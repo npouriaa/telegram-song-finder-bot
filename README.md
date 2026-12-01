@@ -53,6 +53,7 @@ Send or forward the file. Nothing else is needed.
 | `/add` | private | Add the bot to a group |
 | `/info` | both | About the bot and its maker |
 | `/song` | group | Reply to a video to find its song |
+| `/cancel` | both | Stop what the bot is doing for you right now |
 
 ## How it works
 
