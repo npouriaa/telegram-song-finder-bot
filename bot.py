@@ -300,20 +300,23 @@ class NoFile(Exception):
     """Why the song file could not be fetched, in words for the user."""
 
 
+YT_BASE = {
+    "quiet": True,
+    "no_warnings": True,
+    "noprogress": True,
+    "noplaylist": True,
+    "proxy": PROXY,
+    "socket_timeout": 30,
+    "retries": 5,
+    "fragment_retries": 5,
+    "extractor_retries": 3,
+    "js_runtimes": {"node": {"path": shutil.which("node") or "/usr/bin/node"}},
+}
+
+
 def fetch_song(query: str, work: Path) -> Path | None:
     """Search YouTube and take the first result that is song-length (skips hour-long mixes)."""
-    base = {
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "noplaylist": True,
-        "proxy": PROXY,
-        "socket_timeout": 30,
-        "retries": 5,
-        "fragment_retries": 5,
-        "extractor_retries": 3,
-        "js_runtimes": {"node": {"path": shutil.which("node") or "/usr/bin/node"}},
-    }
+    base = YT_BASE
     found = []
     for attempt in range(3):
         try:
@@ -329,15 +332,19 @@ def fetch_song(query: str, work: Path) -> Path | None:
     log(f"جستجوی یوتیوب «{query}» ← «{pick and pick.get('title')}» ({pick and pick.get('duration')} ثانیه)")
     if not pick:
         raise NoFile("تو یوتیوب فقط نسخه‌های خیلی طولانی (میکس یا لایو) ازش بود، نسخه‌ی معمولی آهنگ پیدا نشد.")
+    return download_url(pick.get("url") or f"https://www.youtube.com/watch?v={pick['id']}", work)
+
+
+def download_url(url: str, work: Path) -> Path | None:
+    """The audio of one YouTube video as m4a."""
     opts = {
-        **base,
+        **YT_BASE,
         "format": "bestaudio[ext=m4a]/bestaudio/best",
         "outtmpl": str(work / "song.%(ext)s"),
         "ffmpeg_location": FFMPEG,
         # m4a from YouTube is copied as is (no re-encoding, so almost no CPU)
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "160"}],
     }
-    url = pick.get("url") or f"https://www.youtube.com/watch?v={pick['id']}"
     t0 = time.time()
     for attempt in range(3):  # the proxy sometimes drops a TLS handshake; try again before giving up
         try:
@@ -372,7 +379,9 @@ async def send_file(chat_id, to_id, info: dict, work: Path, status=None):
     t0 = time.time()
     why, again = None, True
     try:
-        path = await asyncio.wait_for(asyncio.to_thread(fetch_song, f"{info['artist']} - {info['title']}", work), 180)
+        path = await asyncio.wait_for(
+            asyncio.to_thread(download_url, info["url"], work) if info.get("url")
+            else asyncio.to_thread(fetch_song, f"{info['artist']} - {info['title']}", work), 180)
         if not path:
             why = "دانلود تموم شد ولی فایلش ساخته نشد."
         elif path.stat().st_size > 49 * 1024 * 1024:
@@ -638,6 +647,200 @@ async def on_pick(q: dict, rid: str, which: str):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# ---------- search by name ----------
+PAGE = 5  # results per page
+SEARCHES: dict[str, dict] = {}  # rid -> {"to": message to reply to, "q": query, "items": [...]} (in memory, like RETRIES)
+USAGE_TEXT = "🔎 اسم آهنگ یا یه خط از متنش رو بعد از دستور بنویس:\n/search عشق تو خوابی بود و بس"
+
+
+def search_query(msg: dict, cmd: str | None, private: bool) -> str | None:
+    """The song name typed as text: «/search name» (or «/song name») anywhere, any plain text in private."""
+    text = (msg.get("text") or "").strip()
+    if cmd in ("search", "song"):
+        q = re.sub(r"^/\w+(?:@\w+)?\s*", "", text)
+    elif cmd or not private:
+        return None
+    else:
+        q = "" if is_trigger(msg) else text
+    q = q.strip()
+    return q if 2 <= len(q) <= 100 else None
+
+
+def replied_text(msg: dict | None) -> str | None:
+    """A text message that someone answered with «آهنگش؟» is the thing to search (a link or media is handled elsewhere)."""
+    if not msg or media_of(msg) or link_media(msg):
+        return None
+    t = (msg.get("text") or "").strip()
+    return t[:100] if len(t) >= 2 and not t.startswith("/") else None
+
+
+def search_youtube(query: str) -> list[dict]:
+    """Up to 20 song-length results (skips mixes and clips), as {id, title, artist, secs}."""
+    for attempt in range(3):
+        try:
+            with yt_dlp.YoutubeDL({**YT_BASE, "extract_flat": True}) as y:
+                found = y.extract_info(f"ytsearch20:{query}", download=False).get("entries") or []
+            break
+        except yt_dlp.utils.DownloadError as e:
+            log(f"search try {attempt + 1}:", str(e)[:120], flush=True)
+            if attempt == 2:
+                raise
+            time.sleep(2)
+    return [{"id": e["id"], "title": e.get("title") or "?", "artist": e.get("uploader") or e.get("channel") or "",
+             "secs": int(e["duration"])}
+            for e in found if e.get("id") and 45 <= (e.get("duration") or 0) <= MAX_SONG_SECONDS]
+
+
+JUNK = (r"official(?:\s+(?:music|lyric|lyrics|audio|video|visuali[sz]er|track|clip))*|(?:music|lyric|lyrics|audio|video)\s+video"
+        r"|lyrics?|lyric\s+video|visuali[sz]er|audio|clip|track|hd|4k|8k|new|\u0627\u0647\u0646\u06af\u062c\u062f\u06cc\u062f|\u0645\u0648\u0632\u06cc\u06a9\s+\u0648\u06cc\u062f\u06cc\u0648|\u0645\u062a\u0646")
+JUNK_RE = re.compile(rf"[\(\[]\s*(?:{JUNK})\s*[\)\]]|\s+(?:{JUNK})\s*$", re.I)
+
+
+def clean_title(yt_title: str, channel: str) -> tuple[str, str]:
+    """«Artist - Title (Official Audio) | tags» -> (title, artist): the same plain shape the Shazam answers have."""
+    t = yt_title.split("|")[0]
+    for _ in range(3):  # peel "(Official Video)", "[Lyric Video]" and trailing "Official Audio"
+        t = JUNK_RE.sub(" ", t).strip()
+    if re.search(r"[A-Za-z]", t):  # an English name with its Persian copy: keep the English
+        t = re.sub(r"[\(\[][^()\[\]]*[\u0600-\u06ff][^()\[\]]*[\)\]]", " ", t)
+        t = re.sub(r"\s+[\u0600-\u06ff\u0640][\u0600-\u06ff\u0640\s\-]*$", "", t)
+    t = re.sub(r"[\"“”«»]", "", t)
+    t = re.sub(r"\s+", " ", t).strip(" -–—_")
+    if " - " in t:
+        artist, title = t.split(" - ", 1)
+        return title.strip() or t, artist.strip()
+    return t or yt_title, channel
+
+
+async def itunes_info(query: str, yt_title: str) -> dict | None:
+    """Shazam-format info (title, artist, album, year, cover) from Apple's index, only if it is plainly the same song."""
+    try:
+        tracks = await asyncio.wait_for(shazam.search_tracks_via_itunes(query, limit=3, proxy=PROXY), 30)
+    except Exception as e:
+        log("itunes:", repr(e)[:120], flush=True)
+        return None
+    low = norm(yt_title)
+    for t in tracks:
+        info = track_info(t)
+        name = norm(re.sub(r"\(.*?\)", "", info["title"]))  # «Begoo Yadete (feat. …)» -> «begoo yadete»
+        if name and name in low and not is_mix(t):
+            return info
+    return None
+
+
+def video_meta(vid: str) -> dict:
+    """Title, artist, album, year and cover of one YouTube video (music uploads carry real track data)."""
+    try:
+        with yt_dlp.YoutubeDL(YT_BASE) as y:
+            i = y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+    except yt_dlp.utils.DownloadError as e:
+        log("meta failed:", str(e)[:120], flush=True)
+        return {}
+    year = i.get("release_year") or (i.get("upload_date") or "")[:4] or None
+    return {"title": i.get("track") or i.get("title"),
+            "artist": i.get("artist") or i.get("creator") or i.get("uploader") or i.get("channel"),
+            "album": i.get("album"), "year": year}
+
+
+def search_view(rid: str, n: int) -> tuple[str, dict]:
+    """Page n of a search: the numbered list and the buttons (1-5, then previous / next)."""
+    sr = SEARCHES[rid]
+    items = sr["items"]
+    pages = (len(items) + PAGE - 1) // PAGE
+    chunk = items[n * PAGE:(n + 1) * PAGE]
+    lines = [f"🔎 <b>{esc(sr['q'])}</b>" + (f"  (صفحه {n + 1} از {pages})" if pages > 1 else ""), ""]
+    for i, it in enumerate(chunk, n * PAGE + 1):
+        lines.append(f"{i}. <b>{esc(it['title'])}</b>\n    🎤 {esc(it['artist'])} · {it['secs'] // 60}:{it['secs'] % 60:02d}")
+    lines.append("\nشماره‌ی آهنگ رو بزن 👇")
+    rows = [[{"text": str(i), "callback_data": f"sr:{rid}:{i - 1}"} for i in range(n * PAGE + 1, n * PAGE + len(chunk) + 1)]]
+    nav = []
+    if n > 0:
+        nav.append({"text": "◀️ قبلی", "callback_data": f"sp:{rid}:{n - 1}"})
+    if n + 1 < pages:
+        nav.append({"text": "بعدی ▶️", "callback_data": f"sp:{rid}:{n + 1}"})
+    if nav:
+        rows.append(nav)
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+async def do_search(chat_id, to_id, query: str, status=None):
+    if status:
+        await edit(chat_id, status, "🔎 دارم سرچ می‌کنم…")
+    else:
+        status = (await reply(chat_id, to_id, "🔎 دارم سرچ می‌کنم…"))["message_id"]
+    USAGE.count("searches")
+    log(f"جستجوی اسم «{query}»")
+    try:
+        items = await asyncio.wait_for(asyncio.to_thread(search_youtube, query), 90)
+    except Exception as e:
+        log("search failed:", e, flush=True)
+        return await edit(chat_id, status, "😕 سرچ انجام نشد (اتصال قطع شد یا کند بود).", retry_kb("search", to_id, query))
+    if not items:
+        return await edit(chat_id, status, "😕 چیزی پیدا نکردم. اسم آهنگ رو با اسم خواننده امتحان کن.")
+    rid = os.urandom(4).hex()
+    SEARCHES[rid] = {"to": to_id, "q": query, "items": items}
+    if len(SEARCHES) > 300:
+        SEARCHES.pop(next(iter(SEARCHES)))
+    text, kb = search_view(rid, 0)
+    try:
+        await api("editMessageText", {"chat_id": chat_id, "message_id": status, "text": text, "parse_mode": "HTML",
+                                      "reply_markup": kb, "link_preview_options": {"is_disabled": True}})
+    except RuntimeError as e:
+        log("edit:", e, flush=True)
+    log(f"{len(items)} نتیجه نشون داده شد")
+
+
+async def on_search_page(q: dict, rid: str, n: int):
+    if rid not in SEARCHES:
+        return await api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "این لیست منقضی شده؛ دوباره اسم آهنگ رو بفرست."})
+    await api("answerCallbackQuery", {"callback_query_id": q["id"]})
+    m = q["message"]
+    text, kb = search_view(rid, n)
+    try:
+        await api("editMessageText", {"chat_id": m["chat"]["id"], "message_id": m["message_id"], "text": text,
+                                      "parse_mode": "HTML", "reply_markup": kb, "link_preview_options": {"is_disabled": True}})
+    except RuntimeError as e:
+        log("edit:", e, flush=True)
+
+
+async def on_search_pick(q: dict, rid: str, idx: int):
+    sr = SEARCHES.pop(rid, None)  # the list goes away with the pick (a second tap on it says "expired")
+    if not sr or idx >= len(sr["items"]):
+        return await api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "این لیست منقضی شده؛ دوباره اسم آهنگ رو بفرست."})
+    it = sr["items"][idx]
+    await api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "دارم می‌فرستم…"})
+    log("انتخاب کرد:", f"{idx + 1}. {it['title']} - {it['artist']}")
+    chat_id, to_id = q["message"]["chat"]["id"], sr["to"]
+    await delete(chat_id, q["message"]["message_id"])
+    cover = f"https://i.ytimg.com/vi/{it['id']}/hqdefault.jpg"
+    info = {"key": "yt:" + it["id"], "title": it["title"], "artist": it["artist"], "cover": cover, "album": None,
+            "year": None, "url": f"https://www.youtube.com/watch?v={it['id']}"}
+    work = Path(tempfile.mkdtemp(prefix="song-"))
+    try:
+        async with JOBS:
+            title, artist = clean_title(it["title"], it["artist"])
+            info.update(title=title, artist=artist)
+            found = await itunes_info(f"{artist} {title}", it["title"])
+            if found:
+                info.update({k: found[k] for k in ("title", "artist", "album", "year") if found.get(k)})
+                info["cover"] = found["cover"] or cover
+            log(f"مشخصات: {info['title']} - {info['artist']}" + (" (از اپل)" if found else " (از عنوان ویدیو)"))
+            lines = [f"🎵 <b>{esc(info['title'])}</b>", f"🎤 {esc(info['artist'])}"]
+            if info["album"]:
+                lines.append(f"💿 {esc(info['album'])}")
+            if info["year"]:
+                lines.append(f"📅 {esc(info['year'])}")
+            caption = "\n".join(lines)
+            rp = {"message_id": to_id, "allow_sending_without_reply": True}
+            try:
+                await api("sendPhoto", {"chat_id": chat_id, "photo": cover, "caption": caption, "parse_mode": "HTML", "reply_parameters": rp})
+            except RuntimeError:
+                await reply(chat_id, to_id, caption)
+            await send_file(chat_id, to_id, info, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 # ---------- private chat ----------
 OWNER = "npouriaa"
 
@@ -684,12 +887,14 @@ def page(name: str, first_name: str = "") -> str:
         return ("📖 <b>راهنما</b>\n\n"
                 "<b>تو پی‌وی:</b>\n"
                 "ویدیو، ویس، آهنگ یا ویدیو مسیج رو بفرست یا فوروارد کن. همین!\n"
-                "لینک ویدیو هم میشه: TikTok، YouTube، Instagram و X (باید لینک ویدیو باشه، نه عکس)\n\n"
+                "لینک ویدیو هم میشه: TikTok، YouTube، Instagram و X (باید لینک ویدیو باشه، نه عکس)\n"
+                "🔎 اسم آهنگ (با خواننده یا بدون خواننده) یا یه خط از متنش رو بنویس تا لیست نتیجه‌ها بیاد، شماره‌ی آهنگ رو بزن تا فایلش بیاد\n\n"
                 "<b>تو گروه:</b>\n"
                 "۱) رباتو به گروه اضافه کن\n"
                 "۲) رو پیامی که آهنگ یا لینک ویدیو (TikTok، YouTube، Instagram، X) داره ریپلای بزن و بنویس:\n"
                 "«آهنگ؟» یا «آهنگش؟» یا «اسم آهنگ؟» یا /song\n"
-                "(همه‌ی کلمه‌ها: /words)\n\n"
+                "(همه‌ی کلمه‌ها: /words)\n"
+                "🔎 سرچ با اسم یا یه خط از متن: /search اسم یا متن (یا روی یه پیام متنی ریپلای بزن و بنویس «آهنگش؟»)\n\n"
                 "<b>دستورها:</b>\n"
                 "/start منوی اصلی\n"
                 "/help همین راهنما\n"
@@ -743,6 +948,12 @@ async def on_callback(q: dict):
     if m and data.startswith("pick:"):
         _, rid, which = data.split(":")
         return await on_pick(q, rid, which)
+    if m and data.startswith("sp:"):
+        _, rid, n = data.split(":")
+        return await on_search_page(q, rid, int(n))
+    if m and data.startswith("sr:"):
+        _, rid, idx = data.split(":")
+        return await on_search_pick(q, rid, int(idx))
     if m and data.startswith("retry:"):
         job = RETRIES.pop(data[6:], None)
         await api("answerCallbackQuery", {"callback_query_id": q["id"],
@@ -752,6 +963,8 @@ async def on_callback(q: dict):
         chat_id, mid = m["chat"]["id"], m["message_id"]
         if job[0] == "find":
             return await handle(chat_id, job[1], job[2], status=mid)
+        if job[0] == "search":
+            return await do_search(chat_id, job[1], job[2], status=mid)
         work = Path(tempfile.mkdtemp(prefix="song-"))
         try:
             async with JOBS:
@@ -828,6 +1041,15 @@ async def on_message(msg: dict):
         if media:
             log(f"{kind_of(msg)} فرستاد ({media.get('duration', '?')} ثانیه، {round(media.get('file_size', 0) / 1e6, 1)} مگ)")
             return await handle(chat_id, msg["message_id"], media)
+        q = search_query(msg, cmd, private=True)
+        if q:
+            return await do_search(chat_id, msg["message_id"], q)
+        if cmd == "search":
+            return await reply(chat_id, msg["message_id"], USAGE_TEXT)
+        q = is_trigger(msg) and replied_text(target)
+        if q:  # «آهنگش؟» under a plain text: search that text
+            log("ریپلای روی متن:", q)
+            return await do_search(chat_id, target["message_id"], q)
         if cmd:
             log("کامند /" + cmd)
         name = {"start": "home", "menu": "home", "help": "help", "info": "info", "about": "info",
@@ -848,6 +1070,13 @@ async def on_message(msg: dict):
             "🎧 <b>آهنگ‌یاب</b>\nرو هر ویدیو، ویس یا آهنگی ریپلای بزن و بنویس «آهنگ؟» یا «آهنگش؟» (یا /song) تا اسم آهنگ و خودش بیاد 🎵\nهمه‌ی کلمه‌ها: /words"})
     if cmd in ("info", "words"):
         return await api("sendMessage", {"chat_id": chat_id, "text": page(cmd), "parse_mode": "HTML"})
+    q = search_query(msg, cmd, private=False)
+    if q:
+        USAGE.used(msg.get("from"), msg["chat"])
+        return await do_search(chat_id, msg["message_id"], q)
+    if cmd == "search":
+        USAGE.used(msg.get("from"), msg["chat"])
+        return await reply(chat_id, msg["message_id"], USAGE_TEXT)
     if not (is_trigger(msg) or cmd == "song"):
         return
     USAGE.used(msg.get("from"), msg["chat"])
@@ -857,7 +1086,11 @@ async def on_message(msg: dict):
         if lm:
             log("لینک:", lm["url"])
             return await handle(chat_id, (target or msg)["message_id"], lm)
-        return  # replied to text, a photo, or nothing: stay quiet
+        q = is_trigger(msg) and replied_text(target)
+        if q:  # «آهنگش؟» under a plain text: search that text
+            log("ریپلای روی متن:", q)
+            return await do_search(chat_id, target["message_id"], q)
+        return  # replied to a photo, or nothing: stay quiet
     await handle(chat_id, target["message_id"], target_media)
 
 
@@ -880,6 +1113,7 @@ async def main():
         {"command": "help", "description": "راهنما"},
         {"command": "words", "description": "کلمه‌هایی که ربات بهشون گوش میده"},
         {"command": "tips", "description": "برای اینکه بهتر پیدا کنه"},
+        {"command": "search", "description": "سرچ آهنگ با اسم یا یه خط از متنش"},
         {"command": "add", "description": "افزودن ربات به گروه"},
         {"command": "cancel", "description": "کنسل کردن کاری که الان انجام میشه"},
         {"command": "info", "description": "درباره‌ی ربات و سازنده"},
@@ -889,6 +1123,7 @@ async def main():
     await api("setMyCommands", {"scope": {"type": "chat", "chat_id": OWNER_ID},
                                 "commands": private_cmds + [{"command": "stats", "description": "آمار (فقط برای تو)"}]})
     await api("setMyCommands", {"scope": {"type": "all_group_chats"}, "commands": [
+        {"command": "search", "description": "سرچ آهنگ با اسم یا یه خط از متنش"},
         {"command": "song", "description": "رو ویدیو ریپلای کن تا آهنگش بیاد"},
         {"command": "words", "description": "کلمه‌هایی که ربات بهشون گوش میده"},
         {"command": "cancel", "description": "کنسل کردن پیدا کردنی که زدی"},
