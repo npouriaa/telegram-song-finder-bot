@@ -584,11 +584,16 @@ async def handle(chat_id: int, to_id: int, media: dict, status=None):
                     pass
             raise
         except NoAudio:
-            log("ویدیوی لینک صدا نداشت (اینستا بدون لاگین صداشو نداد)")
+            insta = "instagram.com" in (media.get("url") or "")
+            log("ویدیوی لینک صدا نداشت" + (" (اینستا بدون لاگین صداشو نداد)" if insta else ""))
             if status:
-                await edit(chat_id, status, "😕 نتونستم صدای این ویدیو رو بگیرم.\n"
-                                            "دلیلش: اینستاگرام صدای این ویدیو رو فقط به کاربرهای لاگین‌شده میده.\n\n"
-                                            "👈 اگه خود ویدیو رو (با صدا) از اینستا برام بفرستی، آهنگشو پیدا می‌کنم.")
+                if insta:
+                    text = ("😕 نتونستم صدای این ویدیو رو بگیرم.\n"
+                            "دلیلش: اینستاگرام صدای این ویدیو رو فقط به کاربرهای لاگین‌شده میده.\n\n"
+                            "👈 اگه خود ویدیو رو (با صدا) از اینستا برام بفرستی، آهنگشو پیدا می‌کنم.")
+                else:
+                    text = "🔇 این ویدیو اصلاً صدا نداره، پس آهنگی توش نیست که پیدا کنم."
+                await edit(chat_id, status, text)
         except yt_dlp.utils.DownloadError as e:
             log("لینک باز نشد:", str(e)[:160])
             if status:
