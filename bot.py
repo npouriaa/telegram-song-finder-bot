@@ -913,6 +913,8 @@ JUNK_RE = re.compile(rf"[\(\[]\s*(?:{JUNK})\s*[\)\]]|\s+(?:{JUNK})\s*$", re.I)
 def clean_title(yt_title: str, channel: str) -> tuple[str, str]:
     """«Artist - Title (Official Audio) | tags» -> (title, artist): the same plain shape the Shazam answers have."""
     t = yt_title.split("|")[0]
+    # "Official Video" / "Music Video" in the middle (before a Persian copy or the channel), with the "I" or "|" people put before it
+    t = re.sub(r"\s+(?:[Il/\\]\s+)?(?:official(?:\s+(?:music|lyric|lyrics|audio|video|visuali[sz]er|track|clip))+|(?:music|lyric|lyrics|audio)\s+video)(?=[\s)\]]|$)", " ", t, flags=re.I)
     for _ in range(3):  # peel "(Official Video)", "[Lyric Video]" and trailing "Official Audio"
         t = JUNK_RE.sub(" ", t).strip()
     if re.search(r"[A-Za-z]", t):  # an English name with its Persian copy: keep the English
@@ -922,6 +924,9 @@ def clean_title(yt_title: str, channel: str) -> tuple[str, str]:
     t = re.sub(r"\s+", " ", t).strip(" -–—_")
     if " - " in t:
         artist, title = t.split(" - ", 1)
+        head, sep, tail = title.rpartition(" - ")  # "Artist - Title - Persian Music Group": drop the channel name
+        if sep and (norm(tail) in norm(channel) or re.search(r"\b(music|group|records?|media|production|entertainment|tv|channel)\b", tail, re.I)):
+            title = head
         return title.strip() or t, artist.strip()
     return t or yt_title, channel
 
