@@ -361,11 +361,209 @@ def download_url(url: str, work: Path) -> Path | None:
     return out if out.exists() else None
 
 
+
+# ---- lyrics (LRCLIB: free, no key; has Persian too) ----
+def lyr_kb(info: dict) -> dict:
+    """The «متن آهنگ» button under a sent song; the song's name is kept in the cache so it works after a restart."""
+    lid = __import__("hashlib").md5(info["key"].encode()).hexdigest()[:10]
+    cache.setdefault("lyr", {})[lid] = [info["artist"], info["title"], info.get("duration")]
+    return {"inline_keyboard": [[{"text": "📜 متن آهنگ", "callback_data": "ly:" + lid}]]}
+
+
+def _clean(t: str) -> str:
+    t = re.sub(r"[\(\[][^)\]]*[\)\]]", " ", t or "")  # (Official Video), [HQ]
+    t = re.sub(r"\b(official|music|video|audio|lyrics?|hq|hd|4k|remix)\b", " ", t, flags=re.I)
+    return re.sub(r"\s+", " ", t).strip(" -–—|")
+
+
+async def find_lyrics(artist: str, title: str):
+    a, t = _clean(artist), _clean(title)
+    if a and t.lower().startswith(a.lower()):  # "Artist - Song" titles
+        t = t[len(a):].strip(" -–—|")
+    queries = [{"track_name": t, "artist_name": a}, {"q": f"{a} {t}".strip()}, {"q": t}]
+    for qs in queries:
+        if not (qs.get("track_name") or qs.get("q")):
+            continue
+        try:
+            async with session.get("https://lrclib.net/api/search", params=qs, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    continue
+                rows = await r.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            continue
+        for row in rows:
+            if row.get("plainLyrics") and not row.get("instrumental"):
+                return row["plainLyrics"].strip()
+    return None
+
+
+
+# reply on a song with one of these (or /lyrics) to get its lyrics; the song need not come from this bot
+LYRIC_WORDS = {norm(w) for w in (
+    "متن", "متنش", "متن اهنگ", "متن اهنگش", "متن این اهنگ", "متن موزیک", "متن موزیکش", "متن این موزیک", "متن ترک", "متن ترکش",
+    "متنو بده", "متنش رو بده", "متنشو بده", "متن اهنگشو بده", "متن اهنگش رو بده", "متن اهنگ چیه", "متنش چیه", "متن اهنگو بده", "متن اهنگ رو بده", "لیریک", "لیریکش", "lyrics", "lyric", "lyrics please")}
+
+
+def is_lyrics(msg: dict, cmd) -> bool:
+    text = msg.get("text") or ""
+    return cmd == "lyrics" or (not text.startswith("/") and norm(text) in LYRIC_WORDS)
+
+
+async def handle_lyrics(chat_id: int, to_id: int, target: dict, media: dict):
+    """Name from the file's own tags, or from memory, or by listening (same as «آهنگش؟»); then only the lyrics."""
+    tag = target.get("audio") or {}
+    if tag.get("title") and tag.get("performer"):
+        artist, title = tag["performer"], tag["title"]
+    else:
+        status = (await reply(chat_id, to_id, "🔎 دارم آهنگشو پیدا می‌کنم…"))["message_id"]
+        uid = media.get("file_unique_id")
+        work = Path(tempfile.mkdtemp(prefix="song-"))
+        try:
+            async with JOBS:
+                if uid and uid in cache["media"]:
+                    info = cache["media"][uid][0]
+                else:
+                    if media.get("file_size", 0) > MAX_IN:
+                        return await edit(chat_id, status, "😕 این فایل بیشتر از ۲۰ مگه و تلگرام اجازه نمیده ربات دانلودش کنه.")
+                    src = await download(media, work)
+                    async def no_wait():
+                        pass
+
+                    try:
+                        track, *_ = await recognize(src, float(media.get("duration") or 0), work, no_wait)
+                    except RateLimited:
+                        return await edit(chat_id, status, "😕 سرور الان خیلی شلوغه؛ چند لحظه دیگه دوباره امتحان کن.")
+                    if not track:
+                        return await edit(chat_id, status, "آهنگشو پیدا نکردم 😕")
+                    info = track_info(track)
+            artist, title = info["artist"], info["title"]
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        await delete(chat_id, status)
+    text = await find_lyrics(artist, title)
+    if not text:
+        return await reply(chat_id, to_id, f"😕 متن «{esc(title)}» رو پیدا نکردم.")
+    await send_lyrics(chat_id, to_id, artist, title, text)
+
+
+def is_english(text: str) -> bool:
+    latin = len(re.findall(r"[A-Za-z]", text))
+    arabic = len(re.findall(r"[\u0600-\u06FF]", text))
+    return latin > 40 and arabic < latin * 0.05
+
+
+async def send_lyrics(chat_id, to_id, artist, title, text):
+    head = f"📜 <b>{esc(title)}</b> — {esc(artist)}\n\n"
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 3600:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    chunks.append(cur)
+    kb = None
+    if is_english(text):  # the translate button is only for English lyrics
+        tid = __import__("hashlib").md5(f"{artist}|{title}".lower().encode()).hexdigest()[:10]
+        cache.setdefault("tl", {})[tid] = [artist, title]
+        kb = {"inline_keyboard": [[{"text": "🇮🇷 ترجمه‌ی فارسی", "callback_data": "tr:" + tid}]]}
+    for i, c in enumerate(chunks):
+        body = {"chat_id": chat_id, "text": (head if i == 0 else "") + esc(c.strip()), "parse_mode": "HTML",
+                "reply_parameters": {"message_id": to_id, "allow_sending_without_reply": True}}
+        if kb and i == len(chunks) - 1:
+            body["reply_markup"] = kb
+        await api("sendMessage", body)
+    save_cache()
+    log(f"📜 متن «{title}» فرستاده شد")
+
+
+TR_LOCK = asyncio.Lock()
+TR_PROMPT = ("Translate these song lyrics into natural, fluent Persian (Farsi). Translate the meaning and feeling, "
+             "not word for word; keep it poetic where the original is, and keep slang and idioms natural in Persian. "
+             "Keep the same line breaks and blank lines. Output only the Persian translation, nothing else.")
+
+
+async def translate_fa(text: str):
+    """Free keyless LLM endpoint (Pollinations). Lyrics go in pieces of ~3300 characters (the free tier allows 1 reply per 45 s per IP, so we wait and retry); None if it fails."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) > 3300 and cur:
+            parts.append(cur)
+            cur = ""
+        cur += line + "\n"
+    parts.append(cur)
+    out = []
+    for p in parts:
+        done = None
+        for _ in range(4):
+            try:
+                async with TR_LOCK, session.post("https://text.pollinations.ai/openai", timeout=aiohttp.ClientTimeout(total=90),
+                                                 json={"model": "openai", "messages": [{"role": "system", "content": TR_PROMPT},
+                                                                                       {"role": "user", "content": p.strip()}]}) as r:
+                    if r.status == 200:
+                        done = ((await r.json())["choices"][0]["message"]["content"] or "").strip()
+                        if done:
+                            break
+                    elif r.status == 402:  # free limit: one reply per 45 s per IP
+                        log("ترجمه: محدودیت رایگان، ۴۶ ثانیه صبر")
+                        await asyncio.sleep(46)
+            except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, IndexError, ValueError):
+                await asyncio.sleep(3)
+        if not done:
+            return None
+        out.append(done)
+    return "\n\n".join(out)
+
+
+async def on_translate(q: dict, tid: str):
+    m = q["message"]
+    song = cache.get("tl", {}).get(tid)
+    if not song:
+        return await api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "این دکمه منقضی شده."})
+    chat_id, mid = m["chat"]["id"], m["message_id"]
+    done = cache.setdefault("trans", {}).get(tid)
+    if not done:
+        await api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "دارم ترجمه می‌کنم… چند ثانیه صبر کن"})
+        status = (await reply(chat_id, mid, "⏳ دارم ترجمه می‌کنم… ممکنه تا ۲ دقیقه طول بکشه"))["message_id"]
+        text = await find_lyrics(song[0], song[1])
+        done = text and await translate_fa(text)
+        await delete(chat_id, status)
+        if not done:
+            return await reply(chat_id, mid, "😕 ترجمه الان جواب نمیده؛ چند دقیقه دیگه دوباره دکمه رو بزن.")
+        cache["trans"][tid] = done
+        save_cache()
+    else:
+        await api("answerCallbackQuery", {"callback_query_id": q["id"]})
+    chunks, cur = [], ""
+    for line in done.split("\n"):
+        if len(cur) + len(line) + 1 > 3600:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    chunks.append(cur)
+    for i, c in enumerate(chunks):
+        await reply(chat_id, mid, ("🇮🇷 <b>ترجمه‌ی فارسی</b>\n\n" if i == 0 else "") + esc(c.strip()))
+    log(f"🇮🇷 ترجمه‌ی «{song[1]}» فرستاده شد")
+
+
+async def on_lyrics(q: dict, lid: str):
+    m = q["message"]
+    song = cache.get("lyr", {}).get(lid)
+    if not song:
+        return await api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "این دکمه منقضی شده."})
+    await api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "دارم متن رو می‌گیرم…"})
+    chat_id, mid = m["chat"]["id"], m["message_id"]
+    text = await find_lyrics(song[0], song[1])
+    if not text:
+        return await reply(chat_id, mid, "😕 متن این آهنگ رو پیدا نکردم.")
+    await send_lyrics(chat_id, mid, song[0], song[1], text)
+
+
 async def send_file(chat_id, to_id, info: dict, work: Path, status=None):
     if info["key"] in cache["audio"]:  # sent before: reuse Telegram's copy, no download
         try:
             await api("sendAudio", {"chat_id": chat_id, "audio": cache["audio"][info["key"]],
-                                    "reply_parameters": {"message_id": to_id, "allow_sending_without_reply": True}})
+                                    "reply_parameters": {"message_id": to_id, "allow_sending_without_reply": True},
+                                    "reply_markup": lyr_kb(info)})
             if status:
                 await delete(chat_id, status)
             USAGE.count("files")
@@ -402,6 +600,7 @@ async def send_file(chat_id, to_id, info: dict, work: Path, status=None):
     form.add_field("title", info["title"])
     form.add_field("performer", info["artist"])
     form.add_field("reply_parameters", json.dumps({"message_id": to_id, "allow_sending_without_reply": True}))
+    form.add_field("reply_markup", json.dumps(lyr_kb(info)))
     form.add_field("audio", path.open("rb"), filename=f"{info['artist']} - {info['title']}"[:110] + ".m4a", content_type="audio/mp4")
     if info["cover"]:
         try:
@@ -953,6 +1152,10 @@ async def on_callback(q: dict):
     if m and data.startswith("pick:"):
         _, rid, which = data.split(":")
         return await on_pick(q, rid, which)
+    if m and data.startswith("tr:"):
+        return await on_translate(q, data[3:])
+    if m and data.startswith("ly:"):
+        return await on_lyrics(q, data[3:])
     if m and data.startswith("sp:"):
         _, rid, n = data.split(":")
         return await on_search_page(q, rid, int(n))
@@ -1020,6 +1223,13 @@ async def on_message(msg: dict):
         for t in mine:
             t.cancel()
         return await reply(chat_id, msg["message_id"], "🛑 کنسل شد." if mine else "الان کاری ندارم که کنسل کنم 🙂")
+
+    if is_lyrics(msg, cmd):
+        USAGE.used(msg.get("from"), msg["chat"])
+        if not target_media:
+            return await reply(chat_id, msg["message_id"], "رو یه آهنگ، ویس یا ویدیو ریپلای بزن و بنویس «متن آهنگ» 📜") if cmd == "lyrics" else None
+        log(f"درخواست متن روی {kind_of(target)}")
+        return await handle_lyrics(chat_id, target["message_id"], target, target_media)
 
     if private:
         USAGE.used(msg.get("from"), msg["chat"])
@@ -1119,6 +1329,7 @@ async def main():
         {"command": "words", "description": "کلمه‌هایی که ربات بهشون گوش میده"},
         {"command": "tips", "description": "برای اینکه بهتر پیدا کنه"},
         {"command": "search", "description": "سرچ آهنگ با اسم یا یه خط از متنش"},
+        {"command": "lyrics", "description": "رو آهنگ ریپلای کن تا متنش بیاد"},
         {"command": "add", "description": "افزودن ربات به گروه"},
         {"command": "cancel", "description": "کنسل کردن کاری که الان انجام میشه"},
         {"command": "info", "description": "درباره‌ی ربات و سازنده"},
@@ -1130,6 +1341,7 @@ async def main():
     await api("setMyCommands", {"scope": {"type": "all_group_chats"}, "commands": [
         {"command": "search", "description": "سرچ آهنگ با اسم یا یه خط از متنش"},
         {"command": "song", "description": "رو ویدیو ریپلای کن تا آهنگش بیاد"},
+        {"command": "lyrics", "description": "رو آهنگ ریپلای کن تا متنش بیاد"},
         {"command": "words", "description": "کلمه‌هایی که ربات بهشون گوش میده"},
         {"command": "cancel", "description": "کنسل کردن پیدا کردنی که زدی"},
         {"command": "help", "description": "راهنما"},
