@@ -228,7 +228,7 @@ async def recognize(src: Path, duration: float, work: Path, on_wait):
         global limited_until, last_call
         clip = work / f"clip{i}.ogg"
         await asyncio.to_thread(cut, src, clip, s)
-        for _ in range(4):
+        for _ in range(7):
             # one shared pace for all jobs: a gap between calls, and a pause after "rate limited"
             now = time.time()
             if limited_until > now:
@@ -239,7 +239,10 @@ async def recognize(src: Path, duration: float, work: Path, on_wait):
                 await asyncio.sleep(gap)
             last_call = time.time()
             try:
-                res = await shazam.recognize(clip.read_bytes(), proxy=PROXY)
+                res = await asyncio.wait_for(shazam.recognize(clip.read_bytes(), proxy=PROXY), 12)
+            except asyncio.TimeoutError:  # the shared proxy sometimes stalls a call: try again
+                log("Shazam جواب نداد، دوباره")
+                continue
             except Exception as e:
                 if "rate limit" in str(e).lower():
                     limited_until = time.time() + COOLDOWN
@@ -380,7 +383,8 @@ async def find_lyrics(artist: str, title: str):
     a, t = _clean(artist), _clean(title)
     if a and t.lower().startswith(a.lower()):  # "Artist - Song" titles
         t = t[len(a):].strip(" -–—|")
-    queries = [{"track_name": t, "artist_name": a}, {"q": f"{a} {t}".strip()}, {"q": t}]
+    queries = [{"track_name": t, "artist_name": a}, {"q": f"{a} {t}".strip()}]
+    words = lambda x: {w for w in re.findall(r"\w+", x.lower()) if len(w) > 2}
     for qs in queries:
         if not (qs.get("track_name") or qs.get("q")):
             continue
@@ -392,7 +396,13 @@ async def find_lyrics(artist: str, title: str):
         except (aiohttp.ClientError, asyncio.TimeoutError):
             continue
         for row in rows:
-            if row.get("plainLyrics") and not row.get("instrumental"):
+            if not row.get("plainLyrics") or row.get("instrumental"):
+                continue
+            # exactly this song: the artist shares a name word AND the title matches; anything looser shows another song's words
+            same_artist = bool(words(a) & words(row.get("artistName") or ""))
+            rt, tt = (row.get("trackName") or "").lower(), t.lower()
+            same_title = bool(tt) and (tt in rt or rt in tt or words(tt) == words(rt))
+            if same_artist and same_title:
                 return row["plainLyrics"].strip()
     return None
 
