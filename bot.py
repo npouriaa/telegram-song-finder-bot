@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import contextvars
 import threading
 import datetime as dt
@@ -706,6 +707,161 @@ async def download(media: dict, work: Path) -> Path:
     return src
 
 
+# ---- links from music sites: the song itself (Spotify, Apple Music, SoundCloud) ----
+MUSIC_RE = re.compile(r"https?://(?:[\w-]+\.)*(?:open\.spotify\.com|spotify\.link|music\.apple\.com|soundcloud\.com)/[^\s<>\"]+", re.I)
+MAX_TRACKS = 10  # one album or playlist link sends at most this many songs
+
+
+def music_link(msg: dict | None) -> str | None:
+    """A Spotify, Apple Music or SoundCloud link in a message's text or caption."""
+    if not msg:
+        return None
+    text = (msg.get("text") or msg.get("caption") or "")
+    for e in msg.get("entities") or msg.get("caption_entities") or ():
+        if e.get("type") == "text_link" and e.get("url"):
+            text += " " + e["url"]
+    m = MUSIC_RE.search(text)
+    return m[0].rstrip(".,)!؟،") if m else None
+
+
+async def get_text(url: str) -> str:
+    async with session.get(url, proxy=PROXY, headers={"User-Agent": "Mozilla/5.0"}, timeout=aiohttp.ClientTimeout(total=30)) as r:
+        if r.status != 200:
+            raise NoFile("صفحه‌ی این لینک باز نشد.")
+        return await r.text()
+
+
+async def spotify_tracks(url: str) -> list[dict]:
+    if "spotify.link" in url:  # short link: follow it
+        async with session.get(url, proxy=PROXY, headers={"User-Agent": "Mozilla/5.0"}) as r:
+            url = str(r.url)
+    m = re.search(r"open\.spotify\.com/(?:intl-\w+/)?(track|album|playlist)/(\w+)", url)
+    if not m:
+        raise NoFile("فقط لینک آهنگ، آلبوم یا پلی‌لیست اسپاتیفای پشتیبانی میشه.")
+    kind, sid = m[1], m[2]
+    html = await get_text(f"https://open.spotify.com/embed/{kind}/{sid}")
+    nd = re.search(r'__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    if not nd:
+        raise NoFile("اطلاعات این لینک از اسپاتیفای نیومد.")
+    pp = json.loads(nd[1])["props"]["pageProps"]
+    e = (pp.get("state") or {}).get("data", {}).get("entity")
+    if pp.get("status") == 404 or not e:
+        raise NoFile("اسپاتیفای این لینک رو پیدا نکرد. یا خصوصیه یا پاک شده؛ پلی‌لیست باید عمومی (Public) باشه.")
+    cover = None
+    try:
+        o = json.loads(await get_text(f"https://open.spotify.com/oembed?url=" + urllib.parse.quote(f"https://open.spotify.com/{kind}/{sid}")))
+        cover = o.get("thumbnail_url")
+    except Exception:
+        pass
+    if kind == "track":
+        artist = ", ".join(a["name"] for a in e.get("artists") or []) or e.get("subtitle", "")
+        year = ((e.get("releaseDate") or {}).get("isoString") or "")[:4] or None
+        return [{"title": e.get("name") or e.get("title"), "artist": artist, "cover": cover, "album": None, "year": year}]
+    album = e.get("name") or e.get("title") if kind == "album" else None
+    return [{"title": t.get("title"), "artist": t.get("subtitle", "").replace("\xa0", " "), "cover": cover, "album": album,
+             "year": ((e.get("releaseDate") or {}).get("isoString") or "")[:4] or None}
+            for t in (e.get("trackList") or []) if t.get("title")]
+
+
+async def apple_tracks(url: str) -> list[dict]:
+    p = urllib.parse.urlsplit(url)
+    q = dict(urllib.parse.parse_qsl(p.query))
+    parts = p.path.strip("/").split("/")
+    country = parts[0] if len(parts[0]) == 2 else "us"
+    ids = [x for x in parts if x.isdigit()]
+    if "/playlist/" in p.path:
+        raise NoFile("پلی‌لیست اپل موزیک فعلاً پشتیبانی نمیشه؛ لینک آهنگ یا آلبوم رو بفرست.")
+    tid = q.get("i") or ("/song/" in p.path and ids and ids[-1])
+    lookup = f"https://itunes.apple.com/lookup?country={country}&id=" + (tid or (ids[-1] if ids else ""))
+    if not tid:
+        lookup += "&entity=song&limit=200"
+    rows = [r for r in json.loads(await get_text(lookup)).get("results", []) if r.get("wrapperType") == "track"]
+    if not rows:
+        raise NoFile("این آهنگ تو اپل موزیک پیدا نشد.")
+    big = lambda r: (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or None
+    return [{"title": r["trackName"], "artist": r["artistName"], "cover": big(r), "album": r.get("collectionName"),
+             "year": (r.get("releaseDate") or "")[:4] or None} for r in rows]
+
+
+def soundcloud_track(url: str) -> dict:
+    with yt_dlp.YoutubeDL({**YT_BASE, "noplaylist": True}) as y:
+        i = y.extract_info(url, download=False)
+    if i.get("entries"):
+        raise NoFile("لینک پلی‌لیست ساندکلاد فعلاً پشتیبانی نمیشه؛ لینک یه آهنگ رو بفرست.")
+    return {"title": i.get("track") or i.get("title") or "?", "artist": i.get("artist") or i.get("uploader") or "",
+            "cover": i.get("thumbnail"), "url": i.get("webpage_url") or url, "album": i.get("album"),
+            "year": (i.get("release_year") or (i.get("upload_date") or "")[:4]) or None}
+
+
+async def handle_music_link(chat_id: int, to_id: int, url: str):
+    site = "spotify" if "spotify" in url.lower() else "apple" if "apple.com" in url.lower() else "soundcloud"
+    USAGE.count("music_links")
+    log(f"لینک موزیک ({site}):", url)
+    status = (await reply(chat_id, to_id, "🔎 دارم لینک رو باز می‌کنم…"))["message_id"]
+    work = Path(tempfile.mkdtemp(prefix="song-"))
+    try:
+        try:
+            if site == "soundcloud":
+                tracks = [await asyncio.wait_for(asyncio.to_thread(soundcloud_track, url), 60)]
+            else:
+                tracks = await asyncio.wait_for(spotify_tracks(url) if site == "spotify" else apple_tracks(url), 60)
+        except NoFile as e:
+            return await edit(chat_id, status, f"😕 {e}")
+        except Exception as e:
+            log("music link:", repr(e)[:150], flush=True)
+            return await edit(chat_id, status, "😕 لینک رو نتونستم باز کنم (اتصال قطع شد یا لینک درست نیست).")
+        tracks = [t for t in tracks if t.get("title")][:MAX_TRACKS]
+        if not tracks:
+            return await edit(chat_id, status, "😕 تو این لینک آهنگی پیدا نشد.")
+        async with JOBS:
+            # the album and the year the site did not give come from Apple's index (the same lookup a recognized song uses)
+            if any(not t.get("year") or not t.get("album") for t in tracks[:1]):
+                found = await itunes_info(f"{tracks[0]['artist']} {tracks[0]['title']}", f"{tracks[0]['artist']} {tracks[0]['title']}")
+                if found:
+                    for t in tracks:
+                        t["year"] = t.get("year") or found.get("year")
+                        if len(tracks) == 1:
+                            t["album"] = t.get("album") or found.get("album")
+                        t["cover"] = t.get("cover") or found.get("cover")
+            rp = {"message_id": to_id, "allow_sending_without_reply": True}
+
+            async def card(lines, cover):
+                try:
+                    if not cover:
+                        raise RuntimeError("no cover")
+                    await api("sendPhoto", {"chat_id": chat_id, "photo": cover, "caption": "\n".join(lines),
+                                            "parse_mode": "HTML", "reply_parameters": rp})
+                except RuntimeError:
+                    await reply(chat_id, to_id, "\n".join(lines))
+
+            if len(tracks) > 1:  # an album or playlist: one card for it, then the songs
+                t0 = tracks[0]
+                lines = [f"💿 <b>{esc(t0['album'])}</b>" if t0.get("album") else f"🎶 <b>{len(tracks)} آهنگ</b>"]
+                if t0.get("album") and t0.get("artist"):
+                    lines.append(f"🎤 {esc(t0['artist'])}")
+                if t0.get("year"):
+                    lines.append(f"📅 {esc(t0['year'])}")
+                lines.append(f"🎶 {len(tracks)} آهنگ")
+                await delete(chat_id, status)
+                await card(lines, t0.get("cover"))
+            for n, t in enumerate(tracks):
+                key = "sc:" + t["url"].split("?")[0] if t.get("url") else "q:" + norm(f"{t['artist']} - {t['title']}")
+                info = {"key": key, "title": t["title"], "artist": t["artist"], "cover": t.get("cover"),
+                        "album": t.get("album"), "year": t.get("year"), "url": t.get("url")}
+                if len(tracks) == 1:  # one song: its cover, name, album and year first, like a recognized song
+                    lines = [f"🎵 <b>{esc(info['title'])}</b>"] + ([f"🎤 {esc(info['artist'])}"] if info["artist"] else [])
+                    if info["album"]:
+                        lines.append(f"💿 {esc(info['album'])}")
+                    if info["year"]:
+                        lines.append(f"📅 {esc(info['year'])}")
+                    await card(lines, info["cover"])
+                    await send_file(chat_id, to_id, info, work, status)
+                else:
+                    await send_file(chat_id, to_id, info, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 # ---------- one request ----------
 async def handle(chat_id: int, to_id: int, media: dict, status=None):
     if media.get("file_size", 0) > MAX_IN:
@@ -1259,10 +1415,15 @@ async def on_message(msg: dict):
         if (is_trigger(msg) or cmd == "song") and target_media:
             log(f"ریپلای «{msg.get('text')}» روی {kind_of(target)}")
             return await handle(chat_id, target["message_id"], target_media)
+        if (is_trigger(msg) or cmd == "song") and not target_media and music_link(target):
+            return await handle_music_link(chat_id, target["message_id"], music_link(target))
         if (is_trigger(msg) or cmd == "song") and not target_media and link_media(target):
             lm = link_media(target)
             log("ریپلای روی لینک:", lm["url"])
             return await handle(chat_id, target["message_id"], lm)
+        ml = music_link(msg) if not cmd or cmd == "song" else None
+        if ml:  # a Spotify, Apple Music or SoundCloud link sent here: the song itself
+            return await handle_music_link(chat_id, msg["message_id"], ml)
         lm = link_media(msg) if not cmd or cmd == "song" else None
         if lm:
             log("لینک فرستاد:", lm["url"])
@@ -1312,6 +1473,9 @@ async def on_message(msg: dict):
     USAGE.used(msg.get("from"), msg["chat"])
     log(f"ریپلای «{msg.get('text')}» روی {kind_of(target) if target else 'هیچی'}")
     if not target_media:
+        ml = music_link(target) or music_link(msg)  # a music-site link: the song itself
+        if ml:
+            return await handle_music_link(chat_id, (target or msg)["message_id"], ml)
         lm = link_media(target) or link_media(msg)  # reply on a message with a video link, or the link in the same message
         if lm:
             log("لینک:", lm["url"])
