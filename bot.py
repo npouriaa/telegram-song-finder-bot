@@ -318,20 +318,38 @@ YT_BASE = {
 }
 
 
+# YouTube refuses some exits ("confirm you're not a bot"): each route is tried in turn until one answers, and the one
+# that worked is used first next time. 20811.. are xray-song's one-server ports (see ~/.config/xray-song/build.py),
+# 10809 is the server's main proxy.
+YT_ROUTES = ["http://127.0.0.1:20811", "http://127.0.0.1:20812", "http://127.0.0.1:20813", "http://127.0.0.1:10809"]
+_yt_good = 0
+
+
+def yt_try(fn):
+    """fn(opts) with each YouTube route in turn; the first that answers wins."""
+    global _yt_good
+    last = None
+    for k in range(len(YT_ROUTES)):
+        i = (_yt_good + k) % len(YT_ROUTES)
+        try:
+            out = fn({**YT_BASE, "proxy": YT_ROUTES[i]})
+        except yt_dlp.utils.DownloadError as e:
+            last = e
+            log(f"یوتیوب از مسیر {i + 1} جواب نداد:", str(e)[:100], flush=True)
+            continue
+        if i != _yt_good:
+            log(f"مسیر یوتیوب شد {i + 1}", flush=True)
+            _yt_good = i
+        return out
+    raise last
+
+
 def fetch_song(query: str, work: Path) -> Path | None:
     """Search YouTube and take the first result that is song-length (skips hour-long mixes)."""
-    base = YT_BASE
-    found = []
-    for attempt in range(3):
-        try:
-            with yt_dlp.YoutubeDL({**base, "extract_flat": True}) as y:
-                found = y.extract_info(f"ytsearch6:{query}", download=False).get("entries") or []
-            break
-        except yt_dlp.utils.DownloadError as e:
-            log(f"search try {attempt + 1}:", str(e)[:120], flush=True)
-            if attempt == 2:
-                raise
-            time.sleep(2)
+    def search(base):
+        with yt_dlp.YoutubeDL({**base, "extract_flat": True}) as y:
+            return y.extract_info(f"ytsearch6:{query}", download=False).get("entries") or []
+    found = yt_try(search)
     pick = next((e for e in found if 60 <= (e.get("duration") or 0) <= MAX_SONG_SECONDS), None)
     log(f"جستجوی یوتیوب «{query}» ← «{pick and pick.get('title')}» ({pick and pick.get('duration')} ثانیه)")
     if not pick:
@@ -342,7 +360,6 @@ def fetch_song(query: str, work: Path) -> Path | None:
 def download_url(url: str, work: Path) -> Path | None:
     """The audio of one YouTube video as m4a."""
     opts = {
-        **YT_BASE,
         "format": "bestaudio[ext=m4a]/bestaudio/best",
         "outtmpl": str(work / "song.%(ext)s"),
         "ffmpeg_location": FFMPEG,
@@ -350,16 +367,10 @@ def download_url(url: str, work: Path) -> Path | None:
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "160"}],
     }
     t0 = time.time()
-    for attempt in range(3):  # the proxy sometimes drops a TLS handshake; try again before giving up
-        try:
-            with yt_dlp.YoutubeDL(opts) as y:
-                y.download([url])
-            break
-        except yt_dlp.utils.DownloadError as e:
-            log(f"download try {attempt + 1}:", str(e)[:120], flush=True)
-            if attempt == 2:
-                raise
-            time.sleep(2)
+    def get(base):
+        with yt_dlp.YoutubeDL({**base, **opts}) as y:
+            y.download([url])
+    yt_try(get)
     out = work / "song.m4a"
     log(f"دانلود از یوتیوب تموم شد ({time.time() - t0:.0f} ثانیه)")
     return out if out.exists() else None
@@ -784,7 +795,7 @@ async def apple_tracks(url: str) -> list[dict]:
 
 
 def soundcloud_track(url: str) -> dict:
-    with yt_dlp.YoutubeDL({**YT_BASE, "noplaylist": True}) as y:
+    with yt_dlp.YoutubeDL({**YT_BASE, "noplaylist": True}) as y:  # SoundCloud: the bot's own tunnel
         i = y.extract_info(url, download=False)
     if i.get("entries"):
         raise NoFile("لینک پلی‌لیست ساندکلاد فعلاً پشتیبانی نمیشه؛ لینک یه آهنگ رو بفرست.")
@@ -1046,16 +1057,10 @@ def replied_text(msg: dict | None) -> str | None:
 
 def search_youtube(query: str) -> list[dict]:
     """Up to 20 song-length results (skips mixes and clips), as {id, title, artist, secs}."""
-    for attempt in range(3):
-        try:
-            with yt_dlp.YoutubeDL({**YT_BASE, "extract_flat": True}) as y:
-                found = y.extract_info(f"ytsearch20:{query}", download=False).get("entries") or []
-            break
-        except yt_dlp.utils.DownloadError as e:
-            log(f"search try {attempt + 1}:", str(e)[:120], flush=True)
-            if attempt == 2:
-                raise
-            time.sleep(2)
+    def search(base):
+        with yt_dlp.YoutubeDL({**base, "extract_flat": True}) as y:
+            return y.extract_info(f"ytsearch20:{query}", download=False).get("entries") or []
+    found = yt_try(search)
     return [{"id": e["id"], "title": e.get("title") or "?", "artist": e.get("uploader") or e.get("channel") or "",
              "secs": int(e["duration"])}
             for e in found if e.get("id") and 45 <= (e.get("duration") or 0) <= MAX_SONG_SECONDS]
@@ -1105,9 +1110,11 @@ async def itunes_info(query: str, yt_title: str) -> dict | None:
 
 def video_meta(vid: str) -> dict:
     """Title, artist, album, year and cover of one YouTube video (music uploads carry real track data)."""
+    def meta(base):
+        with yt_dlp.YoutubeDL(base) as y:
+            return y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
     try:
-        with yt_dlp.YoutubeDL(YT_BASE) as y:
-            i = y.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        i = yt_try(meta)
     except yt_dlp.utils.DownloadError as e:
         log("meta failed:", str(e)[:120], flush=True)
         return {}
